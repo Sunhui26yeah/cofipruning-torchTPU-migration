@@ -139,10 +139,13 @@ class CoFiTrainer(Trainer):
                 },
             ]
             log_params(main_model_params, "main params")
+            # capturable=True keeps AdamW's step counters on the TPU; by default torch keeps them on the CPU and
+            # reads each one with .item() every step. The update math is unchanged.
             self.optimizer = AdamW(
                 main_model_params,
                 betas=(self.args.adam_beta1, self.args.adam_beta2),
                 eps=self.args.adam_epsilon,
+                capturable=True,
             )
 
             if build_l0_optimizer and self.l0_module is not None:
@@ -155,7 +158,7 @@ class CoFiTrainer(Trainer):
                 self.l0_optimizer = AdamW(l0_params,
                                           betas=(self.args.adam_beta1,
                                                  self.args.adam_beta2),
-                                          eps=self.args.adam_epsilon, )
+                                          eps=self.args.adam_epsilon, capturable=True)
 
                 lagrangian_params = [{
                     "params": [p for n, p in self.l0_module.named_parameters() if "lambda" in n],
@@ -166,7 +169,7 @@ class CoFiTrainer(Trainer):
                 self.lagrangian_optimizer = AdamW(lagrangian_params,
                                                     betas=(self.args.adam_beta1,
                                                             self.args.adam_beta2),
-                                                    eps=self.args.adam_epsilon)
+                                                    eps=self.args.adam_epsilon, capturable=True)
 
         if self.lr_scheduler is None:
             if self.additional_args.scheduler_type == "linear":
