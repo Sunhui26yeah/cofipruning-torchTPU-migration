@@ -536,17 +536,18 @@ class CoFiBertSelfOutput(BertSelfOutput):
         hidden_states = self.dense(hidden_states)
         if head_layer_z is not None:
             hidden_states = hidden_states.mul(head_layer_z)
-        if not inference and hidden_states.sum().eq(0).item():
-            hidden_states = hidden_states + input_tensor
-        else:
-            if hidden_z is not None:
-                hidden_states = hidden_states.mul(hidden_z)
-            hidden_states = self.dropout(hidden_states)
-            hidden_states = self.LayerNorm(
-                hidden_states + input_tensor, hidden_z)
-            if hidden_z is not None:
-                hidden_states = hidden_states.mul(hidden_z)
-        return hidden_states
+        # The original branches on hidden_states.sum().eq(0).item() (a host sync per layer); compute both
+        # branches and select on the device instead.
+        out = hidden_states
+        if hidden_z is not None:
+            out = out.mul(hidden_z)
+        out = self.dropout(out)
+        out = self.LayerNorm(out + input_tensor, hidden_z)
+        if hidden_z is not None:
+            out = out.mul(hidden_z)
+        if inference:
+            return out
+        return torch.where(hidden_states.sum().eq(0), hidden_states + input_tensor, out)
 
 
 class CoFiBertOutput(BertOutput):
@@ -562,17 +563,17 @@ class CoFiBertOutput(BertOutput):
         hidden_states = self.dense(hidden_states)
         if mlp_z is not None:
             hidden_states *= mlp_z
-        if not inference and hidden_states.sum().eq(0).item():
-            return hidden_states + input_tensor
-        else:
-            if hidden_z is not None:
-                hidden_states = hidden_states.mul(hidden_z)
-            hidden_states = self.dropout(hidden_states)
-            hidden_states = self.LayerNorm(
-                hidden_states + input_tensor, hidden_z)
-            if hidden_z is not None:
-                hidden_states = hidden_states.mul(hidden_z)
-        return hidden_states
+        # Device-side select instead of the original's hidden_states.sum().eq(0).item() branch (see above).
+        out = hidden_states
+        if hidden_z is not None:
+            out = out.mul(hidden_z)
+        out = self.dropout(out)
+        out = self.LayerNorm(out + input_tensor, hidden_z)
+        if hidden_z is not None:
+            out = out.mul(hidden_z)
+        if inference:
+            return out
+        return torch.where(hidden_states.sum().eq(0), hidden_states + input_tensor, out)
 
 
 class CoFiBertForQuestionAnswering(BertForQuestionAnswering):
