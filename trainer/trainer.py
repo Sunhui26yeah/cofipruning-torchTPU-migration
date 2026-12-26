@@ -96,6 +96,9 @@ class CoFiTrainer(Trainer):
         self.additional_args = additional_args
 
         self.l0_module = l0_module
+        if self.l0_module is not None:
+            # the original leaves the L0 module on the CPU; keep the masks and their optimizer state on the TPU
+            self.l0_module = self.l0_module.to(self.args.device)
         self.prepruning_finetune_steps = 100
         self.start_prune = False
 
@@ -267,7 +270,7 @@ class CoFiTrainer(Trainer):
             self.eval_counter.clear()
 
             for step, inputs in enumerate(epoch_iterator):
-                if self.prepruning_finetune_steps > 0 and self.global_step == self.prepruning_finetune_steps: #! before pruning, run 12272 steps
+                if self.prepruning_finetune_steps > 0 and self.global_step == self.prepruning_finetune_steps and self.l0_module is not None: #! before pruning, run 12272 steps
                     self.start_prune = True
 
                     self.optimizer = None
@@ -421,6 +424,7 @@ class CoFiTrainer(Trainer):
 
         if zs is not None:
             pruned_model_size_info = self.l0_module.calculate_model_size(zs)
+            zs = {key: z.to(self.args.device) for key, z in zs.items()}  # host-computed masks, moved once per eval
 
         for ii, inputs in enumerate(tqdm(dataloader, desc=description, disable=disable_tqdm)):
             if zs is not None:
@@ -541,23 +545,34 @@ class CoFiTrainer(Trainer):
 
     def save_model(self, output_dir: Optional[str] = None):
         output_dir = output_dir if output_dir is not None else self.args.output_dir
-        torch.save(self.l0_module, os.path.join(output_dir, "l0_module.pt"))
+        if self.l0_module is not None:
+            torch.save(self.l0_module, os.path.join(output_dir, "l0_module.pt"))
 
-        zs = self.l0_module.forward(training=False)
-        torch.save(zs, os.path.join(output_dir, "zs.pt"))
+            zs = self.l0_module.forward(training=False)
+            torch.save(zs, os.path.join(output_dir, "zs.pt"))
 
         self.model.save_pretrained(output_dir)
 
-    def calculate_layer_distillation_loss(self, teacher_outputs, student_outputs, zs):
+    def calculate_layer_distillation_loss(self, teacher_outputs, student_outputs, zs, seq_len=None):
         mse_loss = torch.nn.MSELoss(reduction="mean")
+        if seq_len is not None:
+            # Replaces shortens_inputs: the MSE over the first seq_len positions (the batch's longest sequence),
+            # as the original computes it on inputs truncated to that length. Positions < seq_len are identical
+            # with or without the extra padding, because padded keys are masked out of the attention.
+            ref = teacher_outputs[2][1]
+            pos_mask = (torch.arange(ref.shape[1], device=ref.device) < seq_len).to(ref.dtype).view(1, -1, 1)
+            denom = seq_len.to(ref.dtype) * (ref.shape[0] * ref.shape[2])
+
+            def mse_loss(t, s_):
+                return (((t - s_) ** 2) * pos_mask).sum() / denom
         if self.additional_args.do_layer_distill: #! only do layer distill
             mlp_z = None
             head_layer_z = None
             # logger.info(f"zs={zs}")
             if "mlp_z" in zs:
-                mlp_z = zs["mlp_z"].detach().cpu()
+                mlp_z = zs["mlp_z"].detach()  # kept on the device (the original copies it to the host every step)
             if "head_layer_z" in zs:
-                head_layer_z = zs["head_layer_z"].detach().cpu()
+                head_layer_z = zs["head_layer_z"].detach()
 
             teacher_layer_output = teacher_outputs[2][1:] #! hidden states, with a length of 12. Every has a shape of [32, 65, 768]
             student_layer_output = student_outputs[2][1:] 
@@ -610,29 +625,29 @@ class CoFiTrainer(Trainer):
                     alignment = torch.argmin(layerwiseloss, dim=1)
                 #! added the ordering restriction -> to choose the min loss in 4 student layers
                 elif self.additional_args.layer_distill_version in (3, 4, 5, 6):
-                    last_aligned_layer = 12
+                    # Same search as the original, with static shapes and no host sync: the original's boolean
+                    # indexing, len() and torch.tensor(list) each force a device-to-host copy. As in the original,
+                    # existing_layers masks positions of the sorted order, and the first valid entry is taken.
+                    last_aligned_layer = torch.full((), 12, dtype=torch.long, device=device)
                     alignment = []
                     for search_index in range(len(specified_teacher_layers)-1, -1, -1):
                         indexes = layerwiseloss[search_index].sort()[1]
+                        valid = indexes < last_aligned_layer
                         if existing_layers is not None:
-                            align = indexes[(
-                                indexes < last_aligned_layer) & existing_layers]
-                        else:
-                            align = indexes[indexes < last_aligned_layer]
-                        if len(align) > 0:
-                            align = align[0]
-                        else:
-                            align = last_aligned_layer
+                            valid = valid & existing_layers
+                        first = torch.argmax(valid.to(torch.int32))  # first True (argmax returns the first maximum)
+                        align = torch.where(valid.any(), indexes.gather(0, first.reshape(1)).reshape(()),
+                                            last_aligned_layer)
                         alignment.append(align)
                         last_aligned_layer = align
                     alignment.reverse()
-                    alignment = torch.tensor(alignment).to(device)
+                    alignment = torch.stack(alignment)
                 else:
                     logger.info(
                         f"{self.additional_args.layer_distill_version} version is not specified.")
                     sys.exit()
 
-                layerwise = torch.arange(len(specified_teacher_layers)).to(device)
+                layerwise = torch.arange(len(specified_teacher_layers), device=device)
                 layer_loss += layerwiseloss[layerwise, alignment].sum() #! layerwise: teacher (specified layers) / alignment: student (min loss layers) / layerwiseloss: [4,12]
                 if self.global_step % 100 == 0:
                     logger.info(f"v{self.additional_args.layer_distill_version} Global step: {self.global_step}, Alignment: " + str(alignment))
@@ -640,8 +655,8 @@ class CoFiTrainer(Trainer):
         else:
             return None
           
-    def calculate_distillation_loss(self, teacher_outputs, student_outputs, zs):
-        layer_loss = self.calculate_layer_distillation_loss(teacher_outputs, student_outputs, zs)
+    def calculate_distillation_loss(self, teacher_outputs, student_outputs, zs, seq_len=None):
+        layer_loss = self.calculate_layer_distillation_loss(teacher_outputs, student_outputs, zs, seq_len)
         distill_loss = layer_loss
 
         ce_distill_loss = F.kl_div(
@@ -680,14 +695,15 @@ class CoFiTrainer(Trainer):
                                        "output_attentions", "output_hidden_states", "return_dict"]
                 teacher_inputs = {key: inputs[key]
                                   for key in teacher_inputs_keys if key in inputs}
-                self.shortens_inputs(teacher_inputs)
                 teacher_outputs = self.teacher_model(**teacher_inputs)
-            self.shortens_inputs(inputs)
+            # Instead of shortens_inputs (a host sync and a new input shape every step), keep the padded
+            # max_seq_length inputs and mask the layer MSE to the batch's longest sequence.
+            seq_len = inputs["attention_mask"].sum(-1).max()
             student_outputs = model(**inputs) #! get the two outputs
 
             zs = {key: inputs[key] for key in inputs if "_z" in key} #! extract the zs
             distill_loss, distill_ce_loss, loss = self.calculate_distillation_loss(
-                teacher_outputs, student_outputs, zs)
+                teacher_outputs, student_outputs, zs, seq_len)
         else:
             loss = self.compute_loss(model, inputs)
 

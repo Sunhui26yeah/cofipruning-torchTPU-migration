@@ -26,16 +26,16 @@ class CoFiLayerNorm(torch.nn.LayerNorm):
 
     def forward(self, input, hidden_z=None):
         if hidden_z is not None:
-            remaining_index = torch.where(~hidden_z.eq(0))[0]
-            compressed_input = torch.index_select(
-                input, dim=-1, index=remaining_index)
-            compressed_weight = self.weight[remaining_index]
-            compressed_bias = self.bias[remaining_index]
-            normalized_shape = len(remaining_index)
-            normed_input = F.layer_norm(
-                compressed_input, [normalized_shape], compressed_weight, compressed_bias, self.eps)
-            output = input.clone()
-            output[:, :, remaining_index] = normed_input
+            # Static-shape equivalent of the original: LayerNorm over the dims where hidden_z != 0 (biased
+            # variance, as F.layer_norm), the other dims pass through unchanged. The original gathers the
+            # remaining dims with torch.where/index_select, whose output shape depends on the mask values.
+            keep = ~hidden_z.eq(0)
+            m = keep.to(input.dtype)
+            n = m.sum()
+            mean = (input * m).sum(-1, keepdim=True) / n
+            var = (((input - mean) * m) ** 2).sum(-1, keepdim=True) / n
+            normed_input = (input - mean) * torch.rsqrt(var + self.eps) * self.weight + self.bias
+            output = torch.where(keep, normed_input, input)
         else:
             output = F.layer_norm(
                 input, self.normalized_shape, self.weight, self.bias, self.eps)
@@ -536,17 +536,18 @@ class CoFiBertSelfOutput(BertSelfOutput):
         hidden_states = self.dense(hidden_states)
         if head_layer_z is not None:
             hidden_states = hidden_states.mul(head_layer_z)
-        if not inference and hidden_states.sum().eq(0).item():
-            hidden_states = hidden_states + input_tensor
-        else:
-            if hidden_z is not None:
-                hidden_states = hidden_states.mul(hidden_z)
-            hidden_states = self.dropout(hidden_states)
-            hidden_states = self.LayerNorm(
-                hidden_states + input_tensor, hidden_z)
-            if hidden_z is not None:
-                hidden_states = hidden_states.mul(hidden_z)
-        return hidden_states
+        # The original branches on hidden_states.sum().eq(0).item() (a host sync per layer); compute both
+        # branches and select on the device instead.
+        out = hidden_states
+        if hidden_z is not None:
+            out = out.mul(hidden_z)
+        out = self.dropout(out)
+        out = self.LayerNorm(out + input_tensor, hidden_z)
+        if hidden_z is not None:
+            out = out.mul(hidden_z)
+        if inference:
+            return out
+        return torch.where(hidden_states.sum().eq(0), hidden_states + input_tensor, out)
 
 
 class CoFiBertOutput(BertOutput):
@@ -562,17 +563,17 @@ class CoFiBertOutput(BertOutput):
         hidden_states = self.dense(hidden_states)
         if mlp_z is not None:
             hidden_states *= mlp_z
-        if not inference and hidden_states.sum().eq(0).item():
-            return hidden_states + input_tensor
-        else:
-            if hidden_z is not None:
-                hidden_states = hidden_states.mul(hidden_z)
-            hidden_states = self.dropout(hidden_states)
-            hidden_states = self.LayerNorm(
-                hidden_states + input_tensor, hidden_z)
-            if hidden_z is not None:
-                hidden_states = hidden_states.mul(hidden_z)
-        return hidden_states
+        # Device-side select instead of the original's hidden_states.sum().eq(0).item() branch (see above).
+        out = hidden_states
+        if hidden_z is not None:
+            out = out.mul(hidden_z)
+        out = self.dropout(out)
+        out = self.LayerNorm(out + input_tensor, hidden_z)
+        if hidden_z is not None:
+            out = out.mul(hidden_z)
+        if inference:
+            return out
+        return torch.where(hidden_states.sum().eq(0), hidden_states + input_tensor, out)
 
 
 class CoFiBertForQuestionAnswering(BertForQuestionAnswering):

@@ -21,6 +21,7 @@ from models.modeling_bert import CoFiBertForSequenceClassification
 from models.modeling_roberta import CoFiRobertaForSequenceClassification
 from trainer.trainer import CoFiTrainer 
 from utils.utils import *
+from utils.tpu_utils import use_tpu_device
 from models.model_args import ModelArguments
 
 import wandb
@@ -53,6 +54,7 @@ def main():
         model_args, data_args, training_args, additional_args = parser.parse_args_into_dataclasses()
     
     os.makedirs(training_args.output_dir, exist_ok=True)
+    use_tpu_device(training_args)
 
      # Setup logging
     logging.basicConfig(
@@ -95,7 +97,8 @@ def main():
     if data_args.task_name is not None:
         # Downloading and loading a dataset from the hub.
         raw_datasets = load_dataset(
-            "./glue.py", data_args.task_name.replace("-", ""), cache_dir=model_args.cache_dir)
+            "./glue.py", data_args.task_name.replace("-", ""), cache_dir=model_args.cache_dir,
+            trust_remote_code=True)  # datasets>=2.16 (needed for Python 3.12 / numpy 2) asks before running loading scripts
         t_name = data_args.task_name
     elif data_args.dataset_name is not None:
         # Downloading and loading a dataset from the hub.
@@ -332,7 +335,7 @@ def main():
 
     # Get the metric function
     if data_args.task_name is not None:
-        metric = load_metric("glue", data_args.task_name)
+        metric = load_metric("glue", data_args.task_name, trust_remote_code=True)
     else:
         metric = load_metric("accuracy")
 

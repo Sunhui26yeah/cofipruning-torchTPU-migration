@@ -281,7 +281,8 @@ class L0Module(Module):
 
     # during training
     def _sample_z(self, loga):
-        eps = self.get_eps(torch.FloatTensor(*loga.shape)).to(loga.device)
+        # draw the uniform noise on loga's device (the original draws it on the CPU and copies it every step)
+        eps = torch.empty(loga.shape, dtype=loga.dtype, device=loga.device).uniform_(epsilon, 1 - epsilon)
         z = self.quantile_concrete(eps, loga)
         z = F.hardtanh(z, min_val=0, max_val=1)
         return z
@@ -289,6 +290,8 @@ class L0Module(Module):
     # during inference
     def _deterministic_z(self, size, loga):
         # Following https://github.com/asappresearch/flop/blob/e80e47155de83abbe7d90190e00d30bfb85c18d5/flop/hardconcrete.py#L8 line 103
+        # Eval/save only: computed on the host, since topk(k) with a data-dependent k would compile a new TPU program per k.
+        loga = loga.detach().cpu()
         expected_num_nonzeros = torch.sum(1 - self.cdf_qz(0, loga))
         expected_num_zeros = size - expected_num_nonzeros.item()
         try:
