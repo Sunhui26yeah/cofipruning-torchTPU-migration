@@ -12,6 +12,7 @@ Output: L2JSON lines in the log and <output_dir>/l2_checks.json.
 import json
 import os
 import time
+import traceback
 from collections import Counter
 
 import torch
@@ -33,6 +34,7 @@ class _Audit(TorchDispatchMode):
         self.ops = Counter()
         self.cpu_ops = Counter()
         self.syncs = Counter()
+        self.origins = Counter()
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
@@ -45,6 +47,10 @@ class _Audit(TorchDispatchMode):
         if "cpu" in in_devs or "cpu" in out_devs:
             kind = "h2d" if ("cpu" in in_devs and "tpu" in out_devs) else ("d2h" if ("tpu" in in_devs and "cpu" in out_devs) else "cpu")
             self.cpu_ops[f"{name}[{kind}]"] += 1
+            # the innermost frame outside torch internals, to attribute the CPU op to its caller
+            fr = [f for f in traceback.extract_stack()[:-1] if "/torch/" not in f.filename or "/torch/optim/" in f.filename]
+            if fr:
+                self.origins[f"{name}[{kind}] @ {os.path.basename(fr[-1].filename)}:{fr[-1].lineno} {fr[-1].name}"] += 1
             if kind == "d2h":
                 self.syncs[f"{name}[d2h]"] += 1
         if name == "_local_scalar_dense":
@@ -92,7 +98,8 @@ def install(trainer_cls):
             a = state["audit"]
             a.__exit__(None, None, None)
             emit(self, "audit", {"steps": [K, K + AUDIT_STEPS - 1], "total_ops": sum(a.ops.values()),
-                                 "ops_touching_cpu": dict(a.cpu_ops), "host_syncs": dict(a.syncs)})
+                                 "ops_touching_cpu": dict(a.cpu_ops), "host_syncs": dict(a.syncs),
+                                 "cpu_op_origins": dict(a.origins)})
         if gs == PROF_START and state["prof"] is None:
             state["prof"] = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True)
             state["prof"].__enter__()
