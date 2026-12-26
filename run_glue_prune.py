@@ -21,6 +21,7 @@ from models.modeling_bert import CoFiBertForSequenceClassification
 from models.modeling_roberta import CoFiRobertaForSequenceClassification
 from trainer.trainer import CoFiTrainer 
 from utils.utils import *
+from utils.tpu_utils import use_tpu_device
 from models.model_args import ModelArguments
 
 import wandb
@@ -53,6 +54,7 @@ def main():
         model_args, data_args, training_args, additional_args = parser.parse_args_into_dataclasses()
     
     os.makedirs(training_args.output_dir, exist_ok=True)
+    use_tpu_device(training_args)
 
      # Setup logging
     logging.basicConfig(
