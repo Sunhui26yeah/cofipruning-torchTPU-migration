@@ -32,6 +32,12 @@ def _log(self, logs):
 
 cofi_trainer.CoFiTrainer.log = _log
 
+if os.environ.get("COFI_L2_STEP"):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import l2_checks  # noqa: E402
+
+    l2_checks.install(cofi_trainer.CoFiTrainer)
+
 import run_glue_prune  # noqa: E402
 
 if __name__ == "__main__":
