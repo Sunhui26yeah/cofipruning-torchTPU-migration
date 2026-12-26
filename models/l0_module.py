@@ -290,6 +290,8 @@ class L0Module(Module):
     # during inference
     def _deterministic_z(self, size, loga):
         # Following https://github.com/asappresearch/flop/blob/e80e47155de83abbe7d90190e00d30bfb85c18d5/flop/hardconcrete.py#L8 line 103
+        # Eval/save only: computed on the host, since topk(k) with a data-dependent k would compile a new TPU program per k.
+        loga = loga.detach().cpu()
         expected_num_nonzeros = torch.sum(1 - self.cdf_qz(0, loga))
         expected_num_zeros = size - expected_num_nonzeros.item()
         try:

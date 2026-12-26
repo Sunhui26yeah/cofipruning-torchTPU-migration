@@ -424,6 +424,7 @@ class CoFiTrainer(Trainer):
 
         if zs is not None:
             pruned_model_size_info = self.l0_module.calculate_model_size(zs)
+            zs = {key: z.to(self.args.device) for key, z in zs.items()}  # host-computed masks, moved once per eval
 
         for ii, inputs in enumerate(tqdm(dataloader, desc=description, disable=disable_tqdm)):
             if zs is not None:
