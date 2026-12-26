@@ -553,8 +553,18 @@ class CoFiTrainer(Trainer):
 
         self.model.save_pretrained(output_dir)
 
-    def calculate_layer_distillation_loss(self, teacher_outputs, student_outputs, zs):
+    def calculate_layer_distillation_loss(self, teacher_outputs, student_outputs, zs, seq_len=None):
         mse_loss = torch.nn.MSELoss(reduction="mean")
+        if seq_len is not None:
+            # Replaces shortens_inputs: the MSE over the first seq_len positions (the batch's longest sequence),
+            # as the original computes it on inputs truncated to that length. Positions < seq_len are identical
+            # with or without the extra padding, because padded keys are masked out of the attention.
+            ref = teacher_outputs[2][1]
+            pos_mask = (torch.arange(ref.shape[1], device=ref.device) < seq_len).to(ref.dtype).view(1, -1, 1)
+            denom = seq_len.to(ref.dtype) * (ref.shape[0] * ref.shape[2])
+
+            def mse_loss(t, s_):
+                return (((t - s_) ** 2) * pos_mask).sum() / denom
         if self.additional_args.do_layer_distill: #! only do layer distill
             mlp_z = None
             head_layer_z = None
@@ -645,8 +655,8 @@ class CoFiTrainer(Trainer):
         else:
             return None
           
-    def calculate_distillation_loss(self, teacher_outputs, student_outputs, zs):
-        layer_loss = self.calculate_layer_distillation_loss(teacher_outputs, student_outputs, zs)
+    def calculate_distillation_loss(self, teacher_outputs, student_outputs, zs, seq_len=None):
+        layer_loss = self.calculate_layer_distillation_loss(teacher_outputs, student_outputs, zs, seq_len)
         distill_loss = layer_loss
 
         ce_distill_loss = F.kl_div(
@@ -685,14 +695,15 @@ class CoFiTrainer(Trainer):
                                        "output_attentions", "output_hidden_states", "return_dict"]
                 teacher_inputs = {key: inputs[key]
                                   for key in teacher_inputs_keys if key in inputs}
-                self.shortens_inputs(teacher_inputs)
                 teacher_outputs = self.teacher_model(**teacher_inputs)
-            self.shortens_inputs(inputs)
+            # Instead of shortens_inputs (a host sync and a new input shape every step), keep the padded
+            # max_seq_length inputs and mask the layer MSE to the batch's longest sequence.
+            seq_len = inputs["attention_mask"].sum(-1).max()
             student_outputs = model(**inputs) #! get the two outputs
 
             zs = {key: inputs[key] for key in inputs if "_z" in key} #! extract the zs
             distill_loss, distill_ce_loss, loss = self.calculate_distillation_loss(
-                teacher_outputs, student_outputs, zs)
+                teacher_outputs, student_outputs, zs, seq_len)
         else:
             loss = self.compute_loss(model, inputs)
 
