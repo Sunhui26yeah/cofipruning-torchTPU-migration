@@ -281,7 +281,8 @@ class L0Module(Module):
 
     # during training
     def _sample_z(self, loga):
-        eps = self.get_eps(torch.FloatTensor(*loga.shape)).to(loga.device)
+        # draw the uniform noise on loga's device (the original draws it on the CPU and copies it every step)
+        eps = torch.empty(loga.shape, dtype=loga.dtype, device=loga.device).uniform_(epsilon, 1 - epsilon)
         z = self.quantile_concrete(eps, loga)
         z = F.hardtanh(z, min_val=0, max_val=1)
         return z
