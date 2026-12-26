@@ -560,9 +560,9 @@ class CoFiTrainer(Trainer):
             head_layer_z = None
             # logger.info(f"zs={zs}")
             if "mlp_z" in zs:
-                mlp_z = zs["mlp_z"].detach().cpu()
+                mlp_z = zs["mlp_z"].detach()  # kept on the device (the original copies it to the host every step)
             if "head_layer_z" in zs:
-                head_layer_z = zs["head_layer_z"].detach().cpu()
+                head_layer_z = zs["head_layer_z"].detach()
 
             teacher_layer_output = teacher_outputs[2][1:] #! hidden states, with a length of 12. Every has a shape of [32, 65, 768]
             student_layer_output = student_outputs[2][1:] 
@@ -615,29 +615,29 @@ class CoFiTrainer(Trainer):
                     alignment = torch.argmin(layerwiseloss, dim=1)
                 #! added the ordering restriction -> to choose the min loss in 4 student layers
                 elif self.additional_args.layer_distill_version in (3, 4, 5, 6):
-                    last_aligned_layer = 12
+                    # Same search as the original, with static shapes and no host sync: the original's boolean
+                    # indexing, len() and torch.tensor(list) each force a device-to-host copy. As in the original,
+                    # existing_layers masks positions of the sorted order, and the first valid entry is taken.
+                    last_aligned_layer = torch.full((), 12, dtype=torch.long, device=device)
                     alignment = []
                     for search_index in range(len(specified_teacher_layers)-1, -1, -1):
                         indexes = layerwiseloss[search_index].sort()[1]
+                        valid = indexes < last_aligned_layer
                         if existing_layers is not None:
-                            align = indexes[(
-                                indexes < last_aligned_layer) & existing_layers]
-                        else:
-                            align = indexes[indexes < last_aligned_layer]
-                        if len(align) > 0:
-                            align = align[0]
-                        else:
-                            align = last_aligned_layer
+                            valid = valid & existing_layers
+                        first = torch.argmax(valid.to(torch.int32))  # first True (argmax returns the first maximum)
+                        align = torch.where(valid.any(), indexes.gather(0, first.reshape(1)).reshape(()),
+                                            last_aligned_layer)
                         alignment.append(align)
                         last_aligned_layer = align
                     alignment.reverse()
-                    alignment = torch.tensor(alignment).to(device)
+                    alignment = torch.stack(alignment)
                 else:
                     logger.info(
                         f"{self.additional_args.layer_distill_version} version is not specified.")
                     sys.exit()
 
-                layerwise = torch.arange(len(specified_teacher_layers)).to(device)
+                layerwise = torch.arange(len(specified_teacher_layers), device=device)
                 layer_loss += layerwiseloss[layerwise, alignment].sum() #! layerwise: teacher (specified layers) / alignment: student (min loss layers) / layerwiseloss: [4,12]
                 if self.global_step % 100 == 0:
                     logger.info(f"v{self.additional_args.layer_distill_version} Global step: {self.global_step}, Alignment: " + str(alignment))
