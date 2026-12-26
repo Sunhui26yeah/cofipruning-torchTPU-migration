@@ -281,8 +281,9 @@ class L0Module(Module):
 
     # during training
     def _sample_z(self, loga):
-        # draw the uniform noise on loga's device (the original draws it on the CPU and copies it every step)
-        eps = torch.empty(loga.shape, dtype=loga.dtype, device=loga.device).uniform_(epsilon, 1 - epsilon)
+        # PROBE (issue #7): draw the noise on the CPU with the CPU RNG, exactly as the original code, then copy it to
+        # loga's device, so that the mask-noise stream matches the GPU run of the original. Fails L2(a) by design.
+        eps = self.get_eps(torch.FloatTensor(*loga.shape)).to(loga.device)
         z = self.quantile_concrete(eps, loga)
         z = F.hardtanh(z, min_val=0, max_val=1)
         return z
